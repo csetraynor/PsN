@@ -105,6 +105,7 @@ Do not take more that max\_steps forward steps, even if there are more covariate
 \nextopt
 \optname{only\_successful}
 Default not set. Only consider runs with MINIMIZATION SUCCESSFUL (or equivalent for non-classical estimation methods) when selecting the covariate to add/remove in each step. 
+Backward elimination stops with an incomplete-search error if any required removal model has no finite numeric OFV or minimization status, or if its minimization is unsuccessful when only\_successful is set. The failed relations and reasons are recorded in the SCM log; the incomplete step does not determine a final backward model. When only\_successful is not set, unsuccessful fits with a finite OFV and defined minimization status remain eligible, but require careful review.
 \nextopt
 \optdefault{p\_backward}{N}
 Default is 0.05. Using the p\_backward option, you can specify the p-value to use for the backward deletion. 

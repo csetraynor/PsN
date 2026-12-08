@@ -9,6 +9,8 @@ use Data::Dumper;
 use File::Copy 'copy';
 use File::Spec;
 use List::Util qw(max);
+use Scalar::Util qw(looks_like_number);
+use POSIX qw(isfinite);
 use status_bar;
 use Mouse;
 use MouseX::Params::Validate;
@@ -3091,11 +3093,10 @@ sub modelfit_analyze
             $self -> models->[$model_number-1]->outputs()->[0]-> have_output()){
             $base_ofv = $self -> models->[$model_number-1] ->
             outputs -> [0] -> get_single_value(attribute=> 'ofv'); #if we have run a start_model we do not want to use this, make sure base_criteria_values is defined if start_model has been run
-        }else{
-            $base_ofv=0;
-            print "Warning: No base ofv. Using 0.\n";
         }
     }
+    croak("SCM base OFV is missing, non-numeric or non-finite")
+        unless _finite_number($base_ofv);
     my $i = 0;
 
     foreach my $parameter ( sort keys %{$self -> relations()} ) {
@@ -3136,9 +3137,9 @@ sub modelfit_analyze
                 $self -> prepared_models->[$model_number-1]{'own'}[$i]->outputs()->[0]-> have_output()){
                 $new_ofv = $self -> prepared_models->[$model_number-1]{'own'}[$i] -> outputs -> [0] -> get_single_value(attribute=> 'ofv');# -> [0][0];
             }
-            $new_ofv = $base_ofv unless ( defined $new_ofv );
             # Only one problem and one sub problem
-            push( @{$return_section{'values'}[0][0]}, $base_ofv - $new_ofv );
+            push( @{$return_section{'values'}[0][0]},
+                _finite_number($new_ofv) ? $base_ofv - $new_ofv : undef );
             $i++;
         }
     }
@@ -3497,6 +3498,51 @@ sub should_add_mdv
     return $add_mdv;
 }
 
+sub _finite_number
+{
+    my $value = shift;
+    return defined $value && !ref($value) && looks_like_number($value) && isfinite($value);
+}
+
+sub _candidate_values
+{
+    my ($model, $only_successful) = @_;
+    return (undef, undef, 'missing output')
+        unless defined $model->outputs and defined $model->outputs->[0]
+            and $model->outputs->[0]->have_output;
+
+    my $output = $model->outputs->[0];
+    my $ofv = $output->get_single_value(attribute => 'ofv');
+    my $successful = $output->get_single_value(attribute => 'minimization_successful');
+    return ($ofv, $successful, 'missing, non-numeric or non-finite OFV')
+        unless _finite_number($ofv);
+    return ($ofv, $successful, 'missing or invalid minimisation status')
+        unless _finite_number($successful);
+    return ($ofv, $successful, 'unsuccessful minimisation')
+        if $only_successful and $successful != 1;
+    return ($ofv, $successful, undef);
+}
+
+sub _check_backward_candidates
+{
+    my ($direction, $relations, $failures, $logfile) = @_;
+    return unless $direction eq 'backward';
+    my @failed;
+    for (my $i = 0; $i < @{$failures}; $i++) {
+        next unless defined $failures->[$i];
+        push @failed, $relations->[$i]{'parameter'} . '-' .
+            $relations->[$i]{'covariate'} . '-' . $relations->[$i]{'state'} .
+            ': ' . $failures->[$i];
+    }
+    return unless @failed;
+    my $message = "Incomplete backward search; removal models cannot be evaluated: " .
+        join('; ', @failed);
+    open(my $log, '>>', $logfile) or croak("Cannot open $logfile: $!");
+    print $log "$message\n";
+    close($log) or croak("Cannot close $logfile: $!");
+    croak($message);
+}
+
 sub gof_ofv
 {
     my $self = shift;
@@ -3510,7 +3556,10 @@ sub gof_ofv
     } elsif ( $direction eq 'backward' ) {
         croak("Backward search needs a 'base' OFV estimate" );
     } else {
-        if ( defined $self -> models -> [$model_number-1] -> outputs -> [0] ->
+        if ( defined $self -> models -> [$model_number-1] -> outputs and
+            defined $self -> models -> [$model_number-1] -> outputs -> [0] and
+            $self -> models -> [$model_number-1] -> outputs -> [0] -> have_output and
+            defined $self -> models -> [$model_number-1] -> outputs -> [0] ->
             get_single_value(attribute=> 'ofv') ) {
             $base_ofv = $self -> models -> [$model_number-1] -> outputs -> [0] ->
             get_single_value(attribute=> 'ofv');
@@ -3520,21 +3569,17 @@ sub gof_ofv
                 $self -> models -> [$model_number-1] -> full_name );
         }
     }
+    croak("SCM base OFV is missing, non-numeric or non-finite")
+        unless _finite_number($base_ofv);
 
     my @models = @{$self -> prepared_models -> [$model_number-1]{'own'}};
     my @ofvs;
-    my @successful;
+    my @failures;
     my $ofvname = 'OFV';
     foreach my $model ( @models ) {
-        #change to MAXNUM if not minimization successful?
-        if ($model -> outputs -> [0]->have_output()){
-            push( @ofvs, $model -> outputs -> [0] -> get_single_value(attribute=> 'ofv') );
-            push( @successful, $model -> outputs -> [0] ->
-                get_single_value(attribute=> 'minimization_successful') );
-        }else{
-            push( @ofvs,undef);
-            push( @successful,undef);
-        }
+        my ($ofv, $successful, $failure) = _candidate_values($model, $self->only_successful);
+        push @ofvs, $ofv;
+        push @failures, $failure;
     }
 
     my ( @ofv_drops, @log_texts );
@@ -3571,8 +3616,7 @@ sub gof_ofv
         -$ofv_changes[$model_number-1]{-$n_param_diff};
         my $test_val;
         my $ofv;
-        if ( (not defined( $ofvs[$i] )) or (not defined $successful[$i]) or
-            ($self->only_successful() and $successful[$i] != 1) ){
+        if (defined $failures[$i]) {
             $test_val = ' ' x 43 . 'FAILED';
             $ofv = ' ' x 4 . 'FAILED';
         } else {
@@ -3595,7 +3639,7 @@ sub gof_ofv
                                 sprintf("%10.5f",$change);
             print LOG $log_text;
             # Significant ?
-            if( defined $ofvs[$i] and $test_val > $change ){
+            if( not defined $failures[$i] and $test_val > $change ){
                 my $yes_text = sprintf("%12s",'YES!  ');
                 $log_text = $log_text.$yes_text;
                 print LOG $yes_text;
@@ -3607,6 +3651,8 @@ sub gof_ofv
     }
     print LOG "\n";
     close ( LOG );
+    _check_backward_candidates($direction, \@step_relations, \@failures,
+        $self->logfile->[$model_number-1]);
 
     my ( %sign, %l_text );
     for ( my $i = 0; $i <= $#models; $i++ ) {
@@ -3672,22 +3718,16 @@ sub gof_pval
                 $self -> models -> [$model_number-1] -> full_name );
         }
     }
+    croak("SCM base OFV is missing, non-numeric or non-finite")
+        unless _finite_number($base_ofv);
 
     my @models = @{$self -> prepared_models -> [$model_number-1]{'own'}};
     my @ofvs;
-    my @successful;
+    my @failures;
     foreach my $model ( @models ) {
-        #change to MAXNUM if not minimization successful?
-        if (defined $model->outputs() and
-            defined $model->outputs()->[0] and
-            $model->outputs()->[0]-> have_output()){
-            push( @ofvs, $model -> outputs -> [0] -> get_single_value(attribute=> 'ofv') );
-            push( @successful, $model -> outputs -> [0] ->
-                get_single_value(attribute=> 'minimization_successful') );
-        }else{
-            push( @ofvs,undef);
-            push( @successful,undef);
-        }
+        my ($ofv, $successful, $failure) = _candidate_values($model, $self->only_successful);
+        push @ofvs, $ofv;
+        push @failures, $failure;
     }
 
     my ( @ofv_drops, @log_texts, @p_values);
@@ -3737,8 +3777,7 @@ sub gof_pval
         my $test_val;
         my $ofv;
         my $failed = 0;
-        if ( (not defined( $ofvs[$i] )) or (not defined $successful[$i]) or
-            ($self->only_successful() and $successful[$i] != 1) ){
+        if (defined $failures[$i]) {
             $test_val = ' ' x 17 . 'FAILED';
             $ofv = ' ' x 4 . 'FAILED';
             $failed = 1;
@@ -3803,12 +3842,11 @@ sub gof_pval
             sprintf("%5s",$n_param_diff);
         print LOG $log_text;
         # Significant ?
-        if( ($change eq '-inf') or
+        if( not $failed and (($change eq '-inf') or
             ($change ne 'inf'
-                    and not $failed
                     and defined $ofvs[$i] and $test_val > $change
                     and (($direction eq 'forward' and $p_values[$i] <= $pval) or
-                    ($direction eq 'backward' and $p_values[$i] >= $pval)))
+                    ($direction eq 'backward' and $p_values[$i] >= $pval))))
         ){
             my $yes_text = sprintf("%14s",'YES!  ');
             my $pval_text;
@@ -3824,7 +3862,7 @@ sub gof_pval
             print LOG $yes_text;
             print LOG $pval_text;
             $drop_sign{$i} = 1;
-        }elsif (defined ($self->xv_pred_data)){
+        }elsif (not $failed and defined ($self->xv_pred_data)){
             #accept everything if xv
             my $yes_text = sprintf("%14s",'XV-ok ');
             my $pval_text;
@@ -3861,6 +3899,8 @@ sub gof_pval
     }
     print LOG "\n";
     close ( LOG );
+    _check_backward_candidates($direction, \@step_relations, \@failures,
+        $self->logfile->[$model_number-1]);
 
     my ( %sign, %l_text );
     for ( my $i = 0; $i <= $#models; $i++ ) {
